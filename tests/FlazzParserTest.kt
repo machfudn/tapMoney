@@ -864,4 +864,336 @@ class FlazzParserTest {
         assertEquals(20_000L, history[6].amount)
         assertEquals(106_501L, history[6].balance)
     }
+
+    @Test
+    fun testFlazzTransactionsStrictlyNewestToOldestAndTake30Limit() {
+        val parser = FlazzParser()
+        val log = StringBuilder()
+
+        // Generate 35 transactions descending from Nov 2026 to Oct 2026
+        val desfireRecords = mutableListOf<ByteArray>()
+        val baseTime = 1478284260 // 04 Nov 2026 18:31:00
+        for (i in 0 until 35) {
+            val rec = ByteArray(32)
+            rec[0] = 0x04 // Payment
+            val amt = 1_000 + i * 100
+            val rawAmt = 16777216 - amt
+            rec[1] = ((rawAmt shr 16) and 0xFF).toByte()
+            rec[2] = ((rawAmt shr 8) and 0xFF).toByte()
+            rec[3] = (rawAmt and 0xFF).toByte()
+            val txSecs = baseTime - i * 3600 // each 1 hour earlier
+            ByteBuffer.wrap(rec, 4, 4).putInt(txSecs)
+            val term = String.format("GATE%04d", i)
+            System.arraycopy(term.toByteArray(Charsets.US_ASCII), 0, rec, 14, 8)
+            val balBefore = 100_000 - i * 500
+            rec[22] = ((balBefore shr 16) and 0xFF).toByte()
+            rec[23] = ((balBefore shr 8) and 0xFF).toByte()
+            rec[24] = (balBefore and 0xFF).toByte()
+            desfireRecords.add(rec)
+        }
+
+        val mockChannel = ApduChannel { cmd ->
+            val hex = cmd.toHexString()
+            when {
+                hex == "00A404000BA0000000180F000001800100" -> "9000".hexToBytes()
+                hex == "00A40100020200" -> "9000".hexToBytes()
+                hex == "00B081008E" -> ";6019111122223333=2512101000000000?".toByteArray(Charsets.US_ASCII) + "9000".hexToBytes()
+                hex == "803200030400000000" -> byteArrayOf(0x00, 0x01, 0x86.toByte(), 0xA0.toByte(), 0x90.toByte(), 0x00) // 100,000
+                hex == "0000400B000004020000" -> "9000".hexToBytes()
+                hex.startsWith("00B084") -> "6A82".hexToBytes()
+                hex.startsWith("00B085") -> "6A82".hexToBytes()
+                hex == "9032030000" -> "9000".hexToBytes()
+                hex.startsWith("9032030001") -> {
+                    val recIdx = cmd[5].toInt() and 0xFF
+                    if (recIdx < desfireRecords.size) desfireRecords[recIdx] + "9000".hexToBytes() else "6A83".hexToBytes()
+                }
+                else -> "6A82".hexToBytes()
+            }
+        }
+
+        val result = parser.parseChannel(mockChannel, "04AABBCCDDEEFF", log)
+        assertNotNull(result)
+        val history = result?.history ?: emptyList()
+        assertEquals(35, history.size)
+
+        // 1. Verify strict descending order (newest to oldest)
+        for (i in 0 until history.size - 1) {
+            val currentDateTime = "${history[i].date} ${history[i].time}"
+            val nextDateTime = "${history[i + 1].date} ${history[i + 1].time}"
+            assertTrue(
+                "Transaction $i ($currentDateTime) must be newer than or equal to transaction ${i + 1} ($nextDateTime)",
+                currentDateTime >= nextDateTime
+            )
+        }
+
+        // 2. Index 0 is the newest transaction
+        assertEquals("GATE0000", history[0].terminalId)
+        assertEquals(1_000L, history[0].amount)
+
+        // 3. Index 34 is the oldest transaction
+        assertEquals("GATE0034", history.last().terminalId)
+
+        // 4. Verify limit 30 takes the 30 NEWEST transactions, not the oldest
+        val limit30 = history.take(30)
+        assertEquals(30, limit30.size)
+        assertEquals("GATE0000", limit30[0].terminalId) // Newest is preserved as first
+        assertEquals("GATE0029", limit30.last().terminalId) // 30th newest is last of limit
+    }
+
+    @Test
+    fun testFlazzZeroAmountTapInTransactionNotSkipped() {
+        val parser = FlazzParser()
+        val log = StringBuilder()
+
+        // SFI 4: Rp 0 Tap In transaction (e.g. MRT Jakarta gate entry)
+        val sfiBuffer = ByteArray(240)
+        sfiBuffer[0] = 0x04 // Payment
+        ByteBuffer.wrap(sfiBuffer, 1, 4).putInt(50_000) // balance 50,000 unchanged
+        sfiBuffer[6] = 0x00
+        sfiBuffer[7] = 0x00
+        sfiBuffer[8] = 0x00 // amount = Rp 0
+        System.arraycopy("TAPINGAT".toByteArray(Charsets.US_ASCII), 0, sfiBuffer, 30, 8)
+        ByteBuffer.wrap(sfiBuffer, 38, 4).putInt(1478284260)
+
+        val mockChannel = ApduChannel { cmd ->
+            val hex = cmd.toHexString()
+            when {
+                hex == "00A404000BA0000000180F000001800100" -> "9000".hexToBytes()
+                hex == "00A40100020200" -> "9000".hexToBytes()
+                hex == "00B081008E" -> ";6019111122223333=2512101000000000?".toByteArray(Charsets.US_ASCII) + "9000".hexToBytes()
+                hex == "803200030400000000" -> byteArrayOf(0x00, 0x00, 0xC3.toByte(), 0x50.toByte(), 0x90.toByte(), 0x00) // 50,000
+                hex == "0000400B000004020000" -> "9000".hexToBytes()
+                hex.startsWith("00B084") -> {
+                    val p2 = cmd[3].toInt() and 0xFF
+                    if (p2 < 240) sfiBuffer.sliceArray(p2 until p2 + 15) + "9000".hexToBytes() else "6A82".hexToBytes()
+                }
+                hex.startsWith("00B085") -> "6A82".hexToBytes()
+                hex == "9032030000" -> "9000".hexToBytes()
+                hex.startsWith("9032030001") -> "6A83".hexToBytes()
+                else -> "6A82".hexToBytes()
+            }
+        }
+
+        val result = parser.parseChannel(mockChannel, "04AABBCCDDEEFF", log)
+        assertNotNull(result)
+        val history = result?.history ?: emptyList()
+        assertEquals(1, history.size)
+        assertEquals("TAPINGAT", history[0].terminalId)
+        assertEquals(0L, history[0].amount)
+        assertEquals(50_000L, history[0].balance)
+    }
+
+    @Test
+    fun testFlazzDesfireProbeFailureStillReadsRecords() {
+        val parser = FlazzParser()
+        val log = StringBuilder()
+
+        val rec0 = ByteArray(32)
+        rec0[0] = 0x04
+        val rawAmt = 16777216 - 15_000
+        rec0[1] = ((rawAmt shr 16) and 0xFF).toByte()
+        rec0[2] = ((rawAmt shr 8) and 0xFF).toByte()
+        rec0[3] = (rawAmt and 0xFF).toByte()
+        ByteBuffer.wrap(rec0, 4, 4).putInt(1476088920)
+        System.arraycopy("INDOMARE".toByteArray(Charsets.US_ASCII), 0, rec0, 14, 8)
+        val balBefore = 50_000
+        rec0[22] = ((balBefore shr 16) and 0xFF).toByte()
+        rec0[23] = ((balBefore shr 8) and 0xFF).toByte()
+        rec0[24] = (balBefore and 0xFF).toByte()
+
+        val mockChannel = ApduChannel { cmd ->
+            val hex = cmd.toHexString()
+            when {
+                hex == "00A404000BA0000000180F000001800100" -> "9000".hexToBytes()
+                hex == "00A40100020200" -> "9000".hexToBytes()
+                hex == "00B081008E" -> ";6019111122223333=2512101000000000?".toByteArray(Charsets.US_ASCII) + "9000".hexToBytes()
+                hex == "803200030400000000" -> byteArrayOf(0x00, 0x00, 0x88.toByte(), 0xB8.toByte(), 0x90.toByte(), 0x00) // 35,000
+                hex == "0000400B000004020000" -> "9000".hexToBytes()
+                hex.startsWith("00B084") -> "6A82".hexToBytes()
+                hex.startsWith("00B085") -> "6A82".hexToBytes()
+                // Probe 90 32 03 00 00 returns 917E (Length Error) on picky firmware
+                hex == "9032030000" -> "917E".hexToBytes()
+                // But record 0 read succeeds
+                hex == "90320300010020" -> rec0 + "9000".hexToBytes()
+                else -> "6A82".hexToBytes()
+            }
+        }
+
+        val result = parser.parseChannel(mockChannel, "04AABBCCDDEEFF", log)
+        assertNotNull(result)
+        val history = result?.history ?: emptyList()
+        assertEquals(1, history.size)
+        assertEquals("INDOMARE", history[0].terminalId)
+        assertEquals(15_000L, history[0].amount)
+        assertEquals(35_000L, history[0].balance)
+    }
+
+    @Test
+    fun testFlazzMultiTopUpAndPaymentSequenceReconciliation() {
+        // Scenario from user plan:
+        // 1. Payment Rp 15,000 (newest, ending balance Rp 105,000)
+        // 2. Top Up Rp 100,000 (ending balance Rp 120,000)
+        // 3. Payment Rp 30,000 (ending balance Rp 20,000)
+        // 4. Payment Rp 10,000 (ending balance Rp 50,000)
+        val card = CardBalanceResult(
+            cardType = "BCA Flazz",
+            issuer = CardIssuer.BCA,
+            cardNumber = "6019123412341234",
+            balance = 105_000L,
+            balanceKnown = true,
+            history = listOf(
+                CardTransactionItem(
+                    type = "Payment",
+                    amount = 15_000L,
+                    balance = null,
+                    date = "2026-11-04",
+                    time = "14:00:00",
+                    terminalId = "INDOMAR1"
+                ),
+                CardTransactionItem(
+                    type = "Top up",
+                    amount = 100_000L,
+                    balance = null,
+                    date = "2026-11-04",
+                    time = "10:00:00",
+                    terminalId = "ATMBCA01"
+                ),
+                CardTransactionItem(
+                    type = "Payment",
+                    amount = 30_000L,
+                    balance = null,
+                    date = "2026-11-03",
+                    time = "16:00:00",
+                    terminalId = "ALFAMAR1"
+                ),
+                CardTransactionItem(
+                    type = "Payment",
+                    amount = 10_000L,
+                    balance = null,
+                    date = "2026-11-03",
+                    time = "09:00:00",
+                    terminalId = "PARKING1"
+                )
+            )
+        )
+
+        val resolved = ReceiptFormatter.resolveEndingBalances(card)
+        assertEquals("All 4 transactions must be retained without loss", 4, resolved.size)
+
+        // 1. Newest payment anchored to current balance (105,000)
+        assertEquals("Payment", resolved[0].type)
+        assertEquals(15_000L, resolved[0].amount)
+        assertEquals(105_000L, resolved[0].balance)
+
+        // 2. Top up backpropagated: 105,000 + 15,000 = 120,000
+        assertEquals("Top up", resolved[1].type)
+        assertEquals(100_000L, resolved[1].amount)
+        assertEquals(120_000L, resolved[1].balance)
+
+        // 3. Payment before top up: 120,000 - 100,000 = 20,000
+        assertEquals("Payment", resolved[2].type)
+        assertEquals(30_000L, resolved[2].amount)
+        assertEquals(20_000L, resolved[2].balance)
+
+        // 4. Oldest payment: 20,000 + 30,000 = 50,000
+        assertEquals("Payment", resolved[3].type)
+        assertEquals(10_000L, resolved[3].amount)
+        assertEquals(50_000L, resolved[3].balance)
+    }
+
+    @Test
+    fun testFlazzChipParserMultiTopUpPreservesOlderTransactionsAndBalances() {
+        val parser = FlazzParser()
+        val log = StringBuilder()
+
+        // Rec 0: Payment 15,000 at T4
+        val rec0 = ByteArray(32)
+        rec0[0] = 0x04
+        rec0[1] = 0xFF.toByte()
+        rec0[2] = 0xC5.toByte()
+        rec0[3] = 0x68.toByte() // 16777216 - 15000
+        ByteBuffer.wrap(rec0, 4, 4).putInt(1391964000)
+        System.arraycopy("INDOMAR1".toByteArray(Charsets.US_ASCII), 0, rec0, 14, 8)
+        rec0[22] = 0x01
+        rec0[23] = 0xD4.toByte()
+        rec0[24] = 0xC0.toByte() // 120,000 before payment -> ending balance 105,000
+
+        // Rec 1: Top up 100,000 at T3
+        val rec1 = ByteArray(32)
+        rec1[0] = 0x01 // Top up
+        rec1[1] = 0x01
+        rec1[2] = 0x86.toByte()
+        rec1[3] = 0xA0.toByte() // 100,000
+        ByteBuffer.wrap(rec1, 4, 4).putInt(1391963000)
+        System.arraycopy("ATMBCA01".toByteArray(Charsets.US_ASCII), 0, rec1, 14, 8)
+        rec1[22] = 0x01
+        rec1[23] = 0xD4.toByte()
+        rec1[24] = 0xC0.toByte() // 120,000 after top up
+
+        // Rec 2: Payment 30,000 at T2
+        val rec2 = ByteArray(32)
+        rec2[0] = 0x04
+        rec2[1] = 0xFF.toByte()
+        rec2[2] = 0x8A.toByte()
+        rec2[3] = 0xD0.toByte() // 16777216 - 30000
+        ByteBuffer.wrap(rec2, 4, 4).putInt(1391962000)
+        System.arraycopy("ALFAMAR1".toByteArray(Charsets.US_ASCII), 0, rec2, 14, 8)
+        rec2[22] = 0x00
+        rec2[23] = 0xC3.toByte()
+        rec2[24] = 0x50.toByte() // 50,000 before payment -> ending balance 20,000
+
+        // Rec 3: Payment 10,000 at T1
+        val rec3 = ByteArray(32)
+        rec3[0] = 0x04
+        rec3[1] = 0xFF.toByte()
+        rec3[2] = 0xD8.toByte()
+        rec3[3] = 0xF0.toByte() // 16777216 - 10000
+        ByteBuffer.wrap(rec3, 4, 4).putInt(1391961000)
+        System.arraycopy("PARKING1".toByteArray(Charsets.US_ASCII), 0, rec3, 14, 8)
+        rec3[22] = 0x00
+        rec3[23] = 0xEA.toByte()
+        rec3[24] = 0x60.toByte() // 60,000 before payment -> ending balance 50,000
+
+        val desfireRecords = listOf(rec0, rec1, rec2, rec3)
+
+        val mockChannel = ApduChannel { cmd ->
+            val hex = cmd.toHexString()
+            when {
+                hex == "00A404000BA0000000180F000001800100" -> "9000".hexToBytes()
+                hex == "00A40100020200" -> "9000".hexToBytes()
+                hex == "00B081008E" -> ";6019123456789012=2512101000000000?".toByteArray(Charsets.US_ASCII) + "9000".hexToBytes()
+                hex == "803200030400000000" -> byteArrayOf(0x00, 0x01, 0x9A.toByte(), 0x28.toByte(), 0x90.toByte(), 0x00) // 105,000
+                hex.startsWith("00B084") || hex.startsWith("00B085") -> "6A82".hexToBytes()
+                hex == "9032030000" -> "9000".hexToBytes()
+                hex.startsWith("9032030001") -> {
+                    val recIdx = cmd[5].toInt() and 0xFF
+                    if (recIdx < desfireRecords.size) desfireRecords[recIdx] + "9000".hexToBytes() else "6A83".hexToBytes()
+                }
+                else -> "6A82".hexToBytes()
+            }
+        }
+
+        val result = parser.parseChannel(mockChannel, "04AABBCCDDEEFF", log)
+        assertNotNull(result)
+        assertEquals(105_000L, result?.balance)
+        val history = result?.history ?: emptyList()
+        assertEquals("All 4 transactions in DESFire cyclic log preserved", 4, history.size)
+
+        // Verify order and balances
+        assertEquals("Payment", history[0].type)
+        assertEquals(15_000L, history[0].amount)
+        assertEquals(105_000L, history[0].balance)
+
+        assertEquals("Top up", history[1].type)
+        assertEquals(100_000L, history[1].amount)
+        assertEquals(120_000L, history[1].balance)
+
+        assertEquals("Payment", history[2].type)
+        assertEquals(30_000L, history[2].amount)
+        assertEquals(20_000L, history[2].balance)
+
+        assertEquals("Payment", history[3].type)
+        assertEquals(10_000L, history[3].amount)
+        assertEquals(50_000L, history[3].balance)
+    }
 }
