@@ -139,7 +139,7 @@ class CardDatabase(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME, 
 
     private fun getTransactions(cardNumber: String): List<CardTransactionItem> {
         val list = mutableListOf<CardTransactionItem>()
-        readableDatabase.query(TABLE_TRANSACTIONS, null, "$COL_CARD_NUMBER = ?", arrayOf(cardNumber), null, null, "$COL_ID DESC").use { cursor ->
+        readableDatabase.query(TABLE_TRANSACTIONS, null, "$COL_CARD_NUMBER = ?", arrayOf(cardNumber), null, null, "$COL_DATE DESC, $COL_TIME DESC, $COL_ID ASC").use { cursor ->
             while (cursor.moveToNext()) {
                 val balanceIndex = cursor.getColumnIndexOrThrow(COL_TX_BALANCE)
                 list += CardTransactionItem(

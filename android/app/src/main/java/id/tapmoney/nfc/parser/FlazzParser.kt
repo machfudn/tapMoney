@@ -242,7 +242,7 @@ class FlazzParser : EmoneyParser {
 
                 val amtBytes = byteArrayOf(0, record[6], record[7], record[8])
                 val amount = ByteBuffer.wrap(amtBytes).int.toLong() and 0xFFFFFFFFL
-                if (amount <= 0L || amount > 100_000_000L) continue
+                if (amount < 0L || amount > 100_000_000L) continue
 
                 val b0 = record[0].toInt() and 0xFF
                 val b1 = record[1].toInt() and 0xFF
@@ -276,10 +276,12 @@ class FlazzParser : EmoneyParser {
 
         // 2. DESFire circular log (File ID 03, up to 256 records)
         try {
-            val flh3Resp = channel.transceive(byteArrayOf(0x90.toByte(), 0x32, 0x03, 0x00, 0x00))
-            if (flh3Resp.isSuccess()) {
-                var consecutiveFailures = 0
-                for (rec in 0 until 256) {
+            try {
+                channel.transceive(byteArrayOf(0x90.toByte(), 0x32, 0x03, 0x00, 0x00))
+            } catch (_: Exception) {}
+
+            var consecutiveFailures = 0
+            for (rec in 0 until 256) {
                     val cmd32 = byteArrayOf(0x90.toByte(), 0x32, 0x03, 0x00, 0x01, rec.toByte(), 0x20)
                     try {
                         var resp = channel.transceive(cmd32)
@@ -315,7 +317,7 @@ class FlazzParser : EmoneyParser {
                         val isPayment = (payload[0].toInt() and 0xFF) == 0x04
                         val rawAmt = ByteBuffer.wrap(byteArrayOf(0, payload[1], payload[2], payload[3])).int.toLong() and 0xFFFFFFFFL
                         val amount = if (isPayment && rawAmt > 0) (16777216L - rawAmt) else rawAmt
-                        if (amount <= 0L || amount > 100_000_000L) continue
+                        if (amount < 0L || amount > 100_000_000L) continue
 
                         val balRaw = ByteBuffer.wrap(byteArrayOf(0, payload[22], payload[23], payload[24])).int.toLong() and 0xFFFFFFFFL
                         val validBal = if (isPayment) {
@@ -351,7 +353,6 @@ class FlazzParser : EmoneyParser {
                         continue
                     }
                 }
-            }
         } catch (e: Exception) {
             log.append("Flazz DESFire circular log err: ${e.message}\n")
         }
@@ -372,8 +373,8 @@ class FlazzParser : EmoneyParser {
                     val amount = amtHex.toLongOrNull(16) ?: 0L
                     val parsedDate = TxDates.parseBcdDateTime(hex.substring(0, 6), hex.substring(6, 12))
                         ?: TxDates.parseHexDateTime(hex.substring(0, 6), hex.substring(6, 12))
-                    val dateObj = parsedDate ?: Date()
-                    if (amount > 0) {
+                    val dateObj = parsedDate
+                    if (amount >= 0 && dateObj != null) {
                         history.add(
                             CardTransactionItem(
                                 type = "Payment",
@@ -391,8 +392,18 @@ class FlazzParser : EmoneyParser {
             }
         }
 
-        val sorted = history
-            .distinctBy { "${it.date}_${it.time}_${it.amount}_${it.terminalId ?: ""}" }
+        val deduplicated = mutableMapOf<String, CardTransactionItem>()
+        for (item in history) {
+            val key = "${item.date}_${item.time}_${item.amount}_${item.terminalId ?: ""}"
+            val existing = deduplicated[key]
+            if (existing == null) {
+                deduplicated[key] = item
+            } else if (existing.balance == null && item.balance != null) {
+                deduplicated[key] = existing.copy(balance = item.balance)
+            }
+        }
+
+        val sorted = deduplicated.values
             .sortedWith(compareByDescending<CardTransactionItem> { "${it.date} ${it.time}" })
             .toMutableList()
 
